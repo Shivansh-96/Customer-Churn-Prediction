@@ -1,97 +1,110 @@
 """
-Customer Churn Prediction — Model Training
-==========================================
-Dataset : Telco Customer Churn (IBM Sample Dataset)
-Model   : Logistic Regression with threshold optimization
-Target  : Predict customer churn (binary classification)
+Customer Churn Prediction - training
+====================================
+Data   : IBM Telco Customer Churn (Churn.csv)
+Model  : sklearn Pipeline (impute/scale numerics, one-hot categoricals) + LogisticRegression
+Split  : stratified 60 / 20 / 20 train / validation / test
+Threshold: chosen on the VALIDATION set only (maximises F2, i.e. recall-weighted);
+           the TEST set is used once, for the final reported metrics.
 
 Usage:
-    python train.py
-    Saves trained model to churn_model.pkl
+    python train.py [--data Churn.csv] [--out-dir .]
+Writes churn_model.pkl (model + threshold + feature list) and metrics.json.
 """
+import argparse
+import json
+from pathlib import Path
 
-import pandas as pd
 import joblib
-from sklearn.model_selection import train_test_split
+import numpy as np
+import pandas as pd
+from sklearn.compose import ColumnTransformer
+from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import classification_report, confusion_matrix, accuracy_score
+from sklearn.metrics import (confusion_matrix, fbeta_score, precision_score,
+                             recall_score, roc_auc_score, accuracy_score)
+from sklearn.model_selection import train_test_split
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
+
+from schema import CATEGORICAL_FEATURES, FEATURES, NUMERIC_FEATURES
+
+SEED = 42
+BETA = 2.0  # F2: recall counts 4x as much as precision (missing a churner is costlier)
+THRESHOLD_GRID = np.round(np.arange(0.05, 0.96, 0.01), 2)
 
 
-# ==============================
-# 1. LOAD & CLEAN DATA
-# ==============================
-df = pd.read_csv("Churn.csv")
-
-# Fix TotalCharges — some entries are whitespace, coerce to numeric
-df["TotalCharges"] = pd.to_numeric(df["TotalCharges"], errors="coerce")
-df["TotalCharges"].fillna(df["TotalCharges"].median(), inplace=True)
-
-# Drop non-predictive ID column
-df = df.drop("customerID", axis=1)
-
-# Encode target
-df["Churn"] = df["Churn"].map({"No": 0, "Yes": 1})
+def load_data(path):
+    df = pd.read_csv(path)
+    # TotalCharges is blank for customers with tenure == 0 (no bill yet) -> 0.0
+    df["TotalCharges"] = pd.to_numeric(df["TotalCharges"], errors="coerce")
+    df.loc[(df["tenure"] == 0) & df["TotalCharges"].isna(), "TotalCharges"] = 0.0
+    X = df[FEATURES].copy()
+    y = df["Churn"].map({"No": 0, "Yes": 1})
+    return X, y
 
 
-# ==============================
-# 2. FEATURES & SPLIT
-# ==============================
-X = df.drop("Churn", axis=1)
-y = df["Churn"]
-
-# One-hot encode categorical features
-X = pd.get_dummies(X, drop_first=True)
-
-X_train, X_test, y_train, y_test = train_test_split(
-    X, y, test_size=0.2, random_state=42
-)
-
-print(f"Train size : {len(X_train)}")
-print(f"Test size  : {len(X_test)}")
-print(f"Churn rate : {y.mean():.1%}")
+def build_pipeline():
+    pre = ColumnTransformer([
+        ("num", Pipeline([("impute", SimpleImputer(strategy="median")),
+                          ("scale", StandardScaler())]), NUMERIC_FEATURES),
+        ("cat", OneHotEncoder(handle_unknown="ignore"), CATEGORICAL_FEATURES),
+    ])
+    return Pipeline([("pre", pre),
+                     ("clf", LogisticRegression(max_iter=1000, class_weight="balanced"))])
 
 
-# ==============================
-# 3. MODEL
-# ==============================
-# class_weight="balanced" compensates for class imbalance (~27% churn)
-model = LogisticRegression(max_iter=2000, class_weight="balanced")
-model.fit(X_train, y_train)
+def pick_threshold(y_val, p_val):
+    scores = [fbeta_score(y_val, (p_val >= t).astype(int), beta=BETA) for t in THRESHOLD_GRID]
+    return float(THRESHOLD_GRID[int(np.argmax(scores))])
 
 
-# ==============================
-# 4. THRESHOLD OPTIMIZATION
-# ==============================
-# Default threshold (0.5) misses many churners — we evaluate multiple thresholds
-# to find the best balance between precision and recall for churn detection.
-
-probs = model.predict_proba(X_test)[:, 1]
-
-print("\n" + "=" * 50)
-print("Threshold Analysis")
-print("=" * 50)
-
-for threshold in [0.3, 0.4, 0.5, 0.6]:
-    preds = (probs >= threshold).astype(int)
-    print(f"\nThreshold: {threshold}")
-    print(classification_report(y_test, preds, target_names=["No Churn", "Churn"]))
-
-# Final evaluation at chosen threshold (0.4 — better recall for churn class)
-THRESHOLD = 0.4
-final_preds = (probs >= THRESHOLD).astype(int)
-
-print("=" * 50)
-print(f"Final Model — Threshold: {THRESHOLD}")
-print("=" * 50)
-print(f"Accuracy : {accuracy_score(y_test, final_preds):.3f}")
-print("\nConfusion Matrix:")
-print(confusion_matrix(y_test, final_preds))
-print("\nClassification Report:")
-print(classification_report(y_test, final_preds, target_names=["No Churn", "Churn"]))
+def report(y, p, t):
+    pred = (p >= t).astype(int)
+    tn, fp, fn, tp = confusion_matrix(y, pred).ravel()
+    return {
+        "n": int(len(y)), "churn_rate": round(float(y.mean()), 4),
+        "accuracy": round(accuracy_score(y, pred), 4),
+        "precision": round(precision_score(y, pred), 4),
+        "recall": round(recall_score(y, pred), 4),
+        f"f{int(BETA)}": round(fbeta_score(y, pred, beta=BETA), 4),
+        "roc_auc": round(roc_auc_score(y, p), 4),
+        "confusion_matrix": {"tn": int(tn), "fp": int(fp), "fn": int(fn), "tp": int(tp)},
+    }
 
 
-# ==============================
-# 5. SAVE MODEL
-# ==============================
-joblib.dump(model, "churn_model.pkl")
-print("\nModel saved to churn_model.pkl")
+def train(data_path="Churn.csv", out_dir="."):
+    X, y = load_data(data_path)
+    X_tmp, X_test, y_tmp, y_test = train_test_split(
+        X, y, test_size=0.20, stratify=y, random_state=SEED)
+    X_train, X_val, y_train, y_val = train_test_split(
+        X_tmp, y_tmp, test_size=0.25, stratify=y_tmp, random_state=SEED)  # 0.25*0.8 = 0.2
+
+    model = build_pipeline().fit(X_train, y_train)
+    p_val = model.predict_proba(X_val)[:, 1]
+    threshold = pick_threshold(y_val, p_val)
+    p_test = model.predict_proba(X_test)[:, 1]
+
+    metrics = {
+        "threshold": threshold,
+        "threshold_criterion": f"max F{int(BETA)} on validation set",
+        "split": {"train": len(X_train), "val": len(X_val), "test": len(X_test)},
+        "validation": report(y_val, p_val, threshold),
+        "test": report(y_test, p_test, threshold),
+        "test_at_default_0.5": report(y_test, p_test, 0.5),
+    }
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    joblib.dump({"model": model, "threshold": threshold, "features": FEATURES}, out / "churn_model.pkl")
+    (out / "metrics.json").write_text(json.dumps(metrics, indent=2))
+    return metrics
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--data", default="Churn.csv")
+    ap.add_argument("--out-dir", default=".")
+    a = ap.parse_args()
+    m = train(a.data, a.out_dir)
+    print(json.dumps(m, indent=2))
+    print(f"\nSaved {Path(a.out_dir) / 'churn_model.pkl'} and metrics.json")
